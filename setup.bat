@@ -6,6 +6,7 @@ IF %ERRORLEVEL% EQU 0 (
 py -%PYTHON_VER% -m pip check tensorflow
 )
 IF %ERRORLEVEL% EQU 0 (
+set CUDA_VISIBLE_DEVICES=-1
 py -%PYTHON_VER% differentiate.py
 py -%PYTHON_VER% image_zlib.py
 py -%PYTHON_VER% evaluate_image.py

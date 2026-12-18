@@ -5,3 +5,5 @@ compressed
 decompressed
 log
 log*.txt
+*.h5
+*.ckpt.*
