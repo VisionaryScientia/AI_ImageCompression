@@ -5,7 +5,7 @@ import zlib
 
 from image_cnn import make_model, settings
 from evaluate_image import \
-  restore_image, prepare_image, compress_image,\
+  restore_image, prepare_image, compress_image, residual_shannon_entropy, \
   restore_image_from_file, latent_compress_image, latent_restore_image, \
   compress_image_to_file, calculate_psnr, KLdiv
 from differentiate import *
@@ -139,6 +139,8 @@ else:
                 cr = h*w/len(encoded_data)
                 restored = restore_image(autoencoder, diff, mask, input_shape, settings.inpaint_size)
                 diff, mask = unshuffle_gilbert_blocks(diff, mask, (h, w), (settings.inpaint_size, settings.inpaint_size))
+                h = residual_shannon_entropy(diff, mask)
+                print("Entropy: ", h)
                 cv.imwrite(os.path.join(out_path, base + "-restored_latent.png"), ae_output)
             else:
                 latent, diff = latent_compress_image(autoencoder, image, input_shape, settings.batch_size)
@@ -167,6 +169,8 @@ else:
                 bad_share = bad_d_var_sum / max(total_d_var_sum, 1.e-12)
                 var_ratio = bad_d_var_sum / max(bad_i_var_sum, 1.e-12)
 
+                h, cr = residual_shannon_entropy(diff)
+                print(f"Entropy AE: H={h:.4f} bpp (CR_lim={cr:.4f})")
                 print(
                    f"bad={bad_d_var_sum:.2f} ({bad_share:.1%}), "
                    f"good={good_d_var_sum:.2f} ({1.0 - bad_share:.1%}), "
@@ -178,7 +182,7 @@ else:
 
             mask_image_upscaled = cv.resize(mask * 255, (0,0), fx=4, fy=4, interpolation=cv.INTER_NEAREST)
             psnr = calculate_psnr(image, restored)
-            print(image_path.numpy().decode(), f"psnr={psnr:.3f}, CR={cr:1.4f}")
+            print(image_path.numpy().decode(), f"psnr={psnr:.3f}, CR={cr:1.4f}, bpp={8/cr:1.4f} ")
             cv.imwrite(os.path.join(out_path, base + "-compressed.png"), np.clip(diff + 128, 0, 255).astype(np.uint8))
             if mask_image_upscaled is not None:
                 cv.imwrite(os.path.join(out_path, base + "-mask.png"), mask_image_upscaled)
@@ -205,7 +209,6 @@ else:
                 pdf_mix = (1.0 - w) * laplace.wrapped_laplace_pdf(x, scale=b1)\
                           + w * laplace.wrapped_laplace_pdf(x, scale=b2)
                 plt.plot(x, pdf_mix, label=f"Wrapped Laplace mix (b1={b1:.2f}, b2={b2:.1f}, w={w:.2f})")
-                #plt.plot(x, stats.laplace.pdf(x, loc=loc, scale=scale), label="Laplace pdf")
                 plt.plot(x, laplace.wrapped_laplace_pdf(x, scale=scale), label="Wrapped Laplace pdf")
                 plt.hist(data, bins=60, color='white', edgecolor='black', alpha=0.7, density=True)
                 plt.yscale("log", basey=2)

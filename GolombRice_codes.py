@@ -599,17 +599,136 @@ class TwoModeTracker(SingleModeTracker):
         self._sync_params()
 
 
+class ThreeModeLaplaceTracker(SingleModeTracker):
+    """
+    Hierarchical three-mode causal tracker for Wrapped Laplace mixtures (8-bit k_init: 1-3-4 layout):
+      1) Split total probability into Body (1 - g2) and Heavy Tail (g2) at x_star2.
+      2) Split Body probability into Zero-Peak (g0) and Main Slope (g1) at x_star1.
+    """
+    def __init__(self, alpha=0.1, max_k=7):
+        super().__init__(alpha=alpha, max_k=min(max_k, 15))
+        self.ema0 = 0
+        self.ema1 = 0
+        self.ema2 = 0
+        self.local_ema = 0
+        self.cur_k = 0
+        self.k0 = 0
+        self.k1 = 2
+        self.k2 = 6
+        self.x_star1 = 1
+        self.x_star2 = 11
+        self.k_init = (0 << 7) | (2 << 4) | 6  # 0x26
+
+    def _k_from_ema(self, ema_val):
+        if ema_val <= (1 << self.s):
+            return 0
+        k = int(ema_val - 1).bit_length() - self.s
+        return k if k < self.max_k else self.max_k
+
+    def _sync_params(self):
+        k0 = min(1, self._k_from_ema(self.ema0))
+        k1 = min(7, self._k_from_ema(self.ema1))
+        k2 = self._k_from_ema(self.ema2)
+
+        # Enforce strict ordering: k0 < k1 < k2
+        if k1 <= k0:
+            k1 = min(7, k0 + 1)
+        if k2 <= k1:
+            k2 = k1 + 1 if k1 < self.max_k else self.max_k
+
+        x_star1 = ((k1 - k0 + 1) << k0) - 1
+        x_star2 = ((k2 - k1 + 1) << k1) - 1
+
+        self.k0, self.k1, self.k2 = k0, k1, k2
+        self.x_star1 = x_star1 if x_star1 > 0 else 1
+        self.x_star2 = x_star2 if x_star2 > 0 else 2
+
+        loc = self.local_ema >> self.s
+        if loc <= self.x_star1:
+            self.cur_k = k0
+        elif loc <= self.x_star2:
+            self.cur_k = k1
+        else:
+            self.cur_k = k2
+
+    def init_k(self, k, values=None):
+        k = int(k)
+        max_k1 = min(7, self.max_k)
+        if k < 0:
+            abs_v = np.abs(values)
+            # Preliminary split into Body vs Tail
+            k_base = int(GolombRiceCodec.estimate_golomb_k(abs_v, max_k1))
+            x0 = max(1, (3 << k_base) - 1)
+            body_vals = abs_v[abs_v <= x0]
+            tail_vals = abs_v[abs_v > x0]
+
+            k0 = 0
+            k1 = int(GolombRiceCodec.estimate_golomb_k(body_vals, max_k1)) if len(body_vals) > 0 else 1
+            k1 = min(max(1, k1), max_k1)
+            k2 = int(GolombRiceCodec.estimate_golomb_k(tail_vals, self.max_k)) if len(tail_vals) > 0 else k1 + 2
+        else:
+            # Unpack 8-bit k_init using 1-3-4 bit layout
+            k0 = (k >> 7) & 0x01
+            k1 = (k >> 4) & 0x07
+            k2 = k & 0x0F
+
+        k0 = min(max(0, k0), 1)
+        k1 = min(max(k0 + 1, k1), max_k1)
+        k2 = min(max(k1 + 1, k2), self.max_k)
+
+        self.ema0 = ((1 << k0) if k0 > 0 else 0) << self.s
+        self.ema1 = (1 << k1) << self.s
+        self.ema2 = (1 << k2) << self.s
+        self.local_ema = self.ema1
+        self._sync_params()
+        self.k_init = (k0 << 7) | ((k1 & 0x07) << 4) | (k2 & 0x0F)
+        return self.k_init
+
+    def next_k(self):
+        return self.cur_k
+
+    def update_k(self, v_int):
+        s = self.s
+        scale = 1 << s
+        half_scale = scale >> 1
+        decay_bias = 1 << (s - 1) if s > 0 else 0
+
+        # Step 1: Split total probability into Tail (g2) and Body (g_body) at x_star2
+        g2 = (v_int * half_scale) // self.x_star2
+        if g2 > scale:
+            g2 = scale
+        g_body = scale - g2
+
+        # Step 2: Split Body probability into Mode 0 (g0) and Mode 1 (g1) at x_star1
+        p1 = (v_int * half_scale) // self.x_star1
+        if p1 > scale:
+            p1 = scale
+        g1 = (g_body * p1) >> s
+        g0 = g_body - g1
+
+        # Standard TwoModeTracker EMA updates (local_ema keeps standard shift s)
+        e0 = self.ema0 - ((self.ema0 + decay_bias) >> s) + ((g0 * v_int) >> s)
+        e1 = self.ema1 - ((self.ema1 + decay_bias) >> s) + ((g1 * v_int) >> s)
+        e2 = self.ema2 - ((self.ema2 + decay_bias) >> s) + ((g2 * v_int) >> s)
+        el = self.local_ema - ((self.local_ema + decay_bias) >> s) + (v_int << s)
+
+        self.ema0 = e0 if e0 > 0 else 0
+        self.ema1 = e1 if e1 > 0 else 0
+        self.ema2 = e2 if e2 > 0 else 0
+        self.local_ema = el if el > 0 else 0
+        self._sync_params()
+
+
 class GolombRiceDynamicCodec(SignBalancer):
     """
     Golomb-Rice entropy coder/decoder delegating parameter adaptation
     (init_k, next_k, update_k) to an interchangeable tracker strategy.
     """
-    name = "GolombRiceDynamicCodec"
 
     def __init__(self, alpha=0.1, max_k=7, tracker=None):
         super().__init__()
         self.tracker = tracker if tracker is not None else SingleModeTracker(alpha=alpha, max_k=max_k)
-
+        self.name = "GolombRiceDynamicCodec" + "_" + self.tracker.__class__.__name__
     @property
     def k_init(self):
         return self.tracker.k_init
@@ -885,6 +1004,8 @@ if __name__ == "__main__":
     test_codec(GolombRiceCodec(), thin_tails)
     test_codec(_GolombRiceDynamicCodec(), thin_tails)
     test_codec(GolombRiceDynamicCodec(), thin_tails)
+    test_codec(GolombRiceDynamicCodec(tracker=TwoModeTracker()), thin_tails)
+    test_codec(GolombRiceDynamicCodec(tracker=ThreeModeLaplaceTracker()), thin_tails)
     test_codec(GolombRiceHierarchyCodec(), thin_tails)
     test_codec(ExpGolombCodec(dynamic=False), thin_tails)
     test_codec(ExpGolombCodec(dynamic=True), thin_tails)

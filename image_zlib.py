@@ -8,7 +8,7 @@ import bitstring
 INT16_SIZE = 2
 CHUNKSIZE = 65536
 #Codec = lambda: ExpGolombCodec(dynamic=False)
-Codec = lambda: GolombRiceDynamicCodec(tracker=TwoModeTracker())
+Codec = lambda: GolombRiceDynamicCodec(tracker=ThreeModeLaplaceTracker())
 USE_BITSTRING = False
 
 

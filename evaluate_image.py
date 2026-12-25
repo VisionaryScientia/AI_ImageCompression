@@ -6,7 +6,7 @@ from differentiate import *
 from image_zlib import \
     decode_datadiff, encode_datadiff,\
     decode_latent, encode_latent
-from gilbert_curve import gilbert2d_coords
+from gilbert_curve import gilbert2d_coords, assign_block_transforms
 
 import cv2
 scale = 127.
@@ -86,6 +86,44 @@ def entropy(labels):
     return -(probs * np.log2(probs)).sum()
 
 
+def _entropy(residuals: np.ndarray) -> tuple:
+    """
+    Computes exact discrete first-order Shannon entropy H(R) in bits/pixel (bpp)
+    and the theoretical lossless compression bound (8.0 / H) over Z_256.
+    """
+    # Map signed int8 [-128..127] or int16 residuals to 256 modular bins [0..255]
+    symbols = np.asarray(residuals, dtype=np.int16).ravel() & 0xFF
+    counts = np.bincount(symbols, minlength=256)
+    nonzero = counts[counts > 0].astype(np.float64)
+
+    probs = nonzero / nonzero.sum()
+    entropy_bpp = float(-np.sum(probs * np.log2(probs)))
+    theoretical_cr = 8.0 / entropy_bpp if entropy_bpp > 0 else float("inf")
+    return entropy_bpp, theoretical_cr
+
+
+def residual_shannon_entropy(residuals: np.ndarray, mask: np.ndarray = None):
+    """
+    Computes discrete first-order Shannon entropy H(R) in bpp and CR_lim = 8 / H(R) over Z_256.
+    If mask is provided (gh, gw), returns a dict with 'all', 'cnn' (mask==1), and 'med' (mask==0).
+    """
+    res_all = _entropy(residuals)
+    if mask is None:
+        return res_all
+
+    h, w = residuals.shape[:2]
+    gh, gw = mask.shape[:2]
+    bh, bw = h // gh, w // gw
+    blocks = residuals.reshape(gh * gw, bh, bw, -1)
+    mask_1d = mask.ravel() > 0
+
+    return {
+        "all": res_all,
+        "cnn": _entropy(blocks[mask_1d]),
+        "med": _entropy(blocks[~mask_1d]),
+    }
+
+
 def block_golomb_bits(res_i8: np.ndarray) -> int:
     """Exact Golomb-Rice bit count for an int8 block using power-of-two thresholds (1 << k)."""
     x = res_i8.ravel().astype(np.int16)
@@ -103,20 +141,24 @@ def fast_infer_single(model, x):
 
 
 def compress_image(model, image: np.ndarray, input_shape, block_size, debug: bool = False):
+
     image_u8 = np.asarray(image, dtype=np.uint8)
     image_f32 = image_u8.astype(np.float32) * (1.0 / 255.0)
     h, w = image_u8.shape[:2]
     bh, bw = input_shape[:2]
     y_offset = bh - block_size
     x_offset = bw - block_size
-
     gh, gw = h // block_size, w // block_size
     coords = [(gy * block_size, gx * block_size) for gy, gx in gilbert2d_coords(gw, gh)]
+    transform_ids, transforms_lut = assign_block_transforms(gilbert2d_coords(gw, gh), block_size)
+    lut_y = transforms_lut[:, :, 0].reshape(8, block_size, block_size)
+    lut_x = transforms_lut[:, :, 1].reshape(8, block_size, block_size)
+    mask_grid = np.zeros((gh,gw), dtype=np.uint8)
     mask = np.zeros(len(coords), dtype=np.uint8)
     pred_image = image_u8.copy() if debug else None
 
     blocks = []
-    for idx, (y, x) in enumerate(coords):
+    for y, x in coords:
         # 1. Seed border strips on top and left (modular int8 2D diff_crop)
         if y < y_offset or x < x_offset:
             continue
@@ -136,206 +178,37 @@ def compress_image(model, image: np.ndarray, input_shape, block_size, debug: boo
             shift_x = 1 if x > 0 else 0
             shift_y = 1 if y > 0 else 0
             crop = image_u8[y - shift_y:y + block_size, x - shift_x:x + block_size]
-            diff_blocks[idx] = med_crop(crop)[shift_y:, shift_x:].astype(np.int8)
-            continue
-
-        pred = preds[pred_idx]
-        pred_idx += 1
-        pred_u8 = np.clip(np.rint(pred[-block_size:, -block_size:] * 255.0), 0, 255).astype(np.uint8)
-        if debug:
-            pred_image[y:y + block_size, x:x + block_size] = pred_u8
-
-        # 3. Direct residual selector: compare what actually goes into the entropy coder
-        orig_patch = image_u8[y:y + block_size, x:x + block_size]
-        nn_res = (orig_patch - pred_u8).view(np.int8)
-
-        crop = image_u8[y - 1:y + block_size, x - 1:x + block_size].copy()
-        delta_res = med_crop(crop)[1:, 1:].astype(np.int8)
-        # L1 energy (mean |residual|) directly correlates with Golomb-Rice bit length
-        nn_cost = np.mean(np.abs(nn_res.astype(np.int16)))
-        delta_cost = np.mean(np.abs(delta_res.astype(np.int16)))
-        if nn_cost <= delta_cost:
-            mask[idx] = 1
-            diff_blocks[idx] = nn_res
+            diff = med_crop(crop)[shift_y:, shift_x:].astype(np.int8)
         else:
-            diff_blocks[idx] = delta_res
+            pred = preds[pred_idx]
+            pred_idx += 1
+            pred_u8 = np.clip(np.rint(pred[-block_size:, -block_size:] * 255.0), 0, 255).astype(np.uint8)
+            if debug:
+                pred_image[y:y + block_size, x:x + block_size] = pred_u8
+
+            # 3. Direct residual selector: compare what actually goes into the entropy coder
+            orig_patch = image_u8[y:y + block_size, x:x + block_size]
+            nn_res = (orig_patch - pred_u8).view(np.int8)
+
+            crop = image_u8[y - 1:y + block_size, x - 1:x + block_size].copy()
+            delta_res = med_crop(crop)[1:, 1:].astype(np.int8)
+            # L1 energy (mean |residual|) directly correlates with Golomb-Rice bit length
+            nn_cost = np.mean(np.abs(nn_res.astype(np.int16)))
+            delta_cost = np.mean(np.abs(delta_res.astype(np.int16)))
+            gy = y//block_size
+            gx = x//block_size 
+            neighbor_bias = 0.5 * ((mask_grid[gy - 1, gx] + mask_grid[gy, gx - 1]) - 1)
+            mask_grid[gy, gx] = 1 if nn_cost <= delta_cost else 0
+            if nn_cost <= delta_cost + neighbor_bias:
+                mask[idx] = 1                
+                diff = nn_res
+            else:
+                diff = delta_res
+
+        t_id = transform_ids[idx]
+        diff_blocks[idx] = diff[lut_y[t_id], lut_x[t_id]]
 
     return diff_blocks.reshape(h, w, 1), mask.reshape((gh, gw)), pred_image
-
-
-def _compress_image(model, image: np.ndarray, input_shape, block_size, debug: bool = False):
-    """ Experimental with SVM block classification"""
-    image_u8 = np.asarray(image, dtype=np.uint8)
-    image_f32 = image_u8.astype(np.float32) * (1.0 / 255.0)
-    h, w = image_u8.shape[:2]
-    bh, bw = input_shape[:2]
-    y_offset = bh - block_size
-    x_offset = bw - block_size
-
-    gh, gw = h // block_size, w // block_size
-    coords = [(gy * block_size, gx * block_size) for gy, gx in gilbert2d_coords(gw, gh)]
-    mask = np.zeros(len(coords), dtype=np.uint8)
-    l1_map = np.zeros((gh, gw, 2), dtype=np.float32)  # ch 0: nn_cost, ch 1: delta_cost
-    pred_image = image_u8.copy() if debug else None
-
-    blocks = []
-    for idx, (y, x) in enumerate(coords):
-        if y < y_offset or x < x_offset:
-            continue
-        block = image_f32[y - y_offset:y + block_size, x - x_offset:x + block_size].copy()
-        mean_v = (block[:-block_size, :].mean() + block[:, :-block_size].mean()) / 2.0
-        block[-block_size:, -block_size:] = mean_v
-        smoothed = cv2.GaussianBlur(block, (3, 3), sigmaX=0.6, borderType=cv2.BORDER_REFLECT_101)
-        blocks.append(smoothed)
-
-    preds = model.predict(np.asarray(blocks, dtype=np.float32), batch_size=128)
-    diff_blocks = np.zeros((len(coords), block_size, block_size, 1), dtype=np.int8)
-    pred_idx = 0
-    for idx, (y, x) in enumerate(coords):
-        gy, gx = y // block_size, x // block_size
-        if y < y_offset or x < x_offset:
-            shift_x = 1 if x > 0 else 0
-            shift_y = 1 if y > 0 else 0
-            crop = image_u8[y - shift_y:y + block_size, x - shift_x:x + block_size]
-            delta_res = med_crop(crop)[shift_y:, shift_x:].astype(np.int8)
-            diff_blocks[idx] = delta_res
-            med_c = float(np.mean(np.abs(delta_res.astype(np.int16))))
-            l1_map[gy, gx, 0] = med_c
-            l1_map[gy, gx, 1] = med_c
-            continue
-
-        pred = preds[pred_idx]
-        pred_idx += 1
-        pred_u8 = np.clip(np.rint(pred[-block_size:, -block_size:] * 255.0), 0, 255).astype(np.uint8)
-        if debug:
-            pred_image[y:y + block_size, x:x + block_size] = pred_u8
-
-        orig_patch = image_u8[y:y + block_size, x:x + block_size]
-        nn_res = (orig_patch - pred_u8).view(np.int8)
-
-        crop = image_u8[y - 1:y + block_size, x - 1:x + block_size].copy()
-        delta_res = med_crop(crop)[1:, 1:].astype(np.int8)
-
-        nn_cost = float(np.mean(np.abs(nn_res.astype(np.int16))))
-        delta_cost = float(np.mean(np.abs(delta_res.astype(np.int16))))
-        l1_map[gy, gx, 0] = nn_cost
-        l1_map[gy, gx, 1] = delta_cost
-
-        if nn_cost <= delta_cost:
-            mask[idx] = 1
-            diff_blocks[idx] = nn_res
-        else:
-            diff_blocks[idx] = delta_res
-
-    _eval_causal_svm_9f(l1_map, y_offset // block_size, x_offset // block_size)
-    return diff_blocks.reshape(h, w, 1), mask.reshape((gh, gw)), pred_image
-
-
-def _eval_causal_svm_2ch(l1_map: np.ndarray, start_gy: int, start_gx: int):
-    """Builds 6-feature vectors from 2-channel l1_map [T, L, TL], trains LinearSVC, and prints metrics."""
-    from sklearn.svm import LinearSVC
-
-    gh, gw, _ = l1_map.shape
-    y0 = max(1, start_gy)
-    x0 = max(1, start_gx)
-
-    # Vectorized extraction of 3 causal neighbors: Top (y-1, x), Left (y, x-1), Top-Left (y-1, x-1)
-    top = l1_map[y0 - 1:gh - 1, x0:gw, :]       # (H', W', 2)
-    left = l1_map[y0:gh, x0 - 1:gw - 1, :]      # (H', W', 2)
-    tl = l1_map[y0 - 1:gh - 1, x0 - 1:gw - 1, :]  # (H', W', 2)
-    cur = l1_map[y0:gh, x0:gw, :]               # (H', W', 2)
-
-    X = np.concatenate([top, left, tl], axis=-1).reshape(-1, 6)
-    gain = (cur[..., 1] - cur[..., 0]).reshape(-1)  # delta_cost - nn_cost
-    y = (gain >= 0.0).astype(np.int32)
-    w_gain = np.abs(gain)
-
-    if len(np.unique(y)) < 2:
-        print("Causal SVM (2-ch): single class only.")
-        return
-
-    mid = len(X) // 2
-    clf = LinearSVC(C=1.0, max_iter=5000, random_state=42)
-    clf.fit(X[:mid], y[:mid], sample_weight=w_gain[:mid] + 1e-3)
-
-    preds = clf.predict(X[mid:])
-    y_test = y[mid:]
-    g_test = w_gain[mid:]
-
-    acc = 100.0 * float(np.mean(preds == y_test))
-    tp = int(np.sum((preds == 1) & (y_test == 1)))
-    fp = int(np.sum((preds == 1) & (y_test == 0)))
-    fn = int(np.sum((preds == 0) & (y_test == 1)))
-    prec = 100.0 * tp / max(1, tp + fp)
-    rec = 100.0 * tp / max(1, tp + fn)
-
-    oracle_gain = float(np.sum(g_test[y_test == 1]))
-    svm_gain = float(np.sum(np.where(preds == 1, np.where(y_test == 1, g_test, -g_test), 0.0)))
-    capture_pct = 100.0 * svm_gain / max(1e-6, oracle_gain)
-
-    print(
-        f"Causal SVM (no mask): Acc={acc:.1f}% | Prec={prec:.1f}% | Rec={rec:.1f}% | "
-        f"L1 Gain Captured={capture_pct:.1f}% of oracle",
-        flush=True,
-    )
-
-
-def _eval_causal_svm_9f(l1_map: np.ndarray, start_gy: int, start_gx: int):
-    """
-    Builds 9-feature vectors [nn_cost_if_used, delta_cost, is_cnn_used] for 3 causal neighbors (T, L, TL),
-    trains LinearSVC on top half, and evaluates accuracy & captured L1 gain on bottom half.
-    """
-    from sklearn.svm import LinearSVC
-
-    gh, gw, _ = l1_map.shape
-    y0 = max(1, start_gy)
-    x0 = max(1, start_gx)
-
-    # Convert 2-ch l1_map [nn_cost, delta_cost] into 3-ch observable state_map [nn_cost_if_used, delta_cost, is_cnn_used]
-    nn_c = l1_map[..., 0]
-    delta_c = l1_map[..., 1]
-    is_cnn = (nn_c < delta_c).astype(np.float32)  # strictly 0.0 on border where nn_c == delta_c
-    state_map = np.stack([nn_c * is_cnn, delta_c, is_cnn], axis=-1)  # (gh, gw, 3)
-    state_map[..., :2] *= (1.0 / 32.0)
-    # Vectorized extraction of 3 causal neighbors: Top (y-1, x), Left (y, x-1), Top-Left (y-1, x-1)
-    top = state_map[y0 - 1:gh - 1, x0:gw, :]
-    left = state_map[y0:gh, x0 - 1:gw - 1, :]
-    tl = state_map[y0 - 1:gh - 1, x0 - 1:gw - 1, :]
-    cur = l1_map[y0:gh, x0:gw, :]
-
-    X = np.concatenate([top, left, tl], axis=-1).reshape(-1, 9)
-    gain = (cur[..., 1] - cur[..., 0]).reshape(-1)  # delta_cost - nn_cost
-    y = (gain >= 0.0).astype(np.int32)
-    w_gain = np.abs(gain)
-
-    if len(np.unique(y)) < 2:
-        print("Causal SVM (9-feat): single class only.")
-        return
-
-    mid = len(X) // 2
-    clf = LinearSVC(C=1.0, dual=False, max_iter=10000, random_state=42)
-    clf.fit(X[:mid], y[:mid], sample_weight=w_gain[:mid] + 1e-3)
-
-    preds = clf.predict(X[mid:])
-    y_test = y[mid:]
-    g_test = w_gain[mid:]
-
-    acc = 100.0 * float(np.mean(preds == y_test))
-    tp = int(np.sum((preds == 1) & (y_test == 1)))
-    fp = int(np.sum((preds == 1) & (y_test == 0)))
-    fn = int(np.sum((preds == 0) & (y_test == 1)))
-    prec = 100.0 * tp / max(1, tp + fp)
-    rec = 100.0 * tp / max(1, tp + fn)
-
-    oracle_gain = float(np.sum(g_test[y_test == 1]))
-    svm_gain = float(np.sum(np.where(preds == 1, np.where(y_test == 1, g_test, -g_test), 0.0)))
-    capture_pct = 100.0 * svm_gain / max(1e-6, oracle_gain)
-
-    print(
-        f"Causal SVM (9f, no mask): Acc={acc:.1f}% | Prec={prec:.1f}% | Rec={rec:.1f}% | "
-        f"L1 Gain Captured={capture_pct:.1f}% of oracle",
-        flush=True,
-    )
 
 
 def restore_image(model, diff: np.ndarray, mask: np.ndarray, input_shape, block_size):
@@ -348,18 +221,21 @@ def restore_image(model, diff: np.ndarray, mask: np.ndarray, input_shape, block_
 
     gh, gw = h // block_size, w // block_size
     coords = [(gy * block_size, gx * block_size) for gy, gx in gilbert2d_coords(gw, gh)]
+    transform_ids, transforms_lut = assign_block_transforms(gilbert2d_coords(gw, gh), block_size)
+    lut_y = transforms_lut[:, :, 0].reshape(8, block_size, block_size)
+    lut_x = transforms_lut[:, :, 1].reshape(8, block_size, block_size)
 
     diff_blocks = diff.reshape(len(coords), block_size, block_size, 1)
     result_image = np.empty((h, w, 1), dtype=np.uint8)
     mask_grid = np.zeros((gh, gw), dtype=np.uint8)
     mask = np.asarray(mask).ravel()
     for idx, (y, x) in enumerate(coords):
-        result_image[y:y + block_size, x:x + block_size] = diff_blocks[idx].view(np.uint8)
+        dst_block = result_image[y:y + block_size, x:x + block_size]
+        t_id = transform_ids[idx]
+        dst_block[lut_y[t_id], lut_x[t_id]] = diff_blocks[idx].view(np.uint8)
         mask_grid[y // block_size, x // block_size] = mask[idx]
 
     mask = mask_grid
-    #result_image = diff.astype(np.uint8)
-    #mask = mask.reshape(h // block_size, w // block_size)
 
     for y in range(0, h, block_size):
         for x in range(0, w, block_size):
@@ -370,7 +246,6 @@ def restore_image(model, diff: np.ndarray, mask: np.ndarray, input_shape, block_
                 block[-block_size:, -block_size:] = mean_v
                 smoothed = cv2.GaussianBlur(block, (3, 3), sigmaX=0.6, borderType=cv2.BORDER_REFLECT_101)
                 predict = fast_infer_single(model, smoothed)
-                #predict = fast_infer_single(model, block)
                 pred_u8 = np.clip(np.rint(predict[-block_size:, -block_size:, :] * 255.0), 0, 255).astype(np.uint8)
                 result_image[y:y + block_size, x:x + block_size, :] += pred_u8
             else:
@@ -486,6 +361,8 @@ def prepare_image(image_path: str, max_dim: int, block_shape: np.array, inpaint_
         return None
     h, w = image.shape[:2]
     h_orig, w_orig = h, w
+    if max_dim is None:
+       max_dim = max(h, w)
     if h > max_dim and w > max_dim:
         if h > w:
             w = w * max_dim // h

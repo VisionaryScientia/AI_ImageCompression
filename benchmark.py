@@ -94,7 +94,7 @@ def collect_benchmark_data(
     rows = []
     input_shape = autoencoder.shape
     bs = int(settings.inpaint_size)
-    max_dim = int(settings.max_dim)
+    max_dim = getattr(settings, "max_dim", None)
     batch_size = int(getattr(settings, "batch_size", 64))
     med_dummy = PureDummyModel(input_shape=input_shape) if bs > 0 else None
 
@@ -137,11 +137,15 @@ def collect_benchmark_data(
                 diff_med, mask_med, _ = compress_image(med_dummy, img_3d, input_shape, bs)
                 med_bytes = len(encode_datadiff(diff_med, mask_med))
                 med_cr = raw_bytes / med_bytes
+                h_med, cr_h_med = residual_shannon_entropy(diff_med)
+                print(f"Entropy   MED: H={h_med:.4f} bpp (CR_lim={cr_h_med:.4f})")
 
                 # 4a. Proposed Hybrid Inpainting Codec (CNN + MED)
                 diff, mask, _ = compress_image(autoencoder, img_3d, input_shape, bs)
                 our_bytes = len(encode_datadiff(diff, mask))
                 our_cr = raw_bytes / our_bytes
+                ent_ip = residual_shannon_entropy(diff, mask=mask)
+                print(f"Entropy IP-AE: H_all={ent_ip['all'][0]:.4f} bpp (CR_lim={ent_ip['all'][1]:.4f}) | H_cnn={ent_ip['cnn'][0]:.4f} bpp | H_med={ent_ip['med'][0]:.4f} bpp")
 
                 n_blocks = int(mask.size)
                 cnn_blocks = int(np.sum(mask > 0))
@@ -179,6 +183,9 @@ def collect_benchmark_data(
                    f"{fname:16s} | {w}x{h} | bpp={bpp:.3f} | "
                    f"IP-AE: CR={latent_cr:.2f}x, PSNR={psnr_val:.2f} dB | "
                    f"JPEG(q={jpg_q}): CR={jpg_lossy_cr:.2f}x, PSNR={jpg_lossy_psnr:.2f} dB", flush=True)
+
+                h_our, cr_h_our = residual_shannon_entropy(diff)
+                print(f"Entropy AE: H={h_our:.4f} bpp (CR_lim={cr_h_our:.4f})")
 
             gain_vs_png = 100.0 * (our_cr - png_cr) / png_cr if png_cr > 0 else 0.0
             gain_vs_med = 100.0 * (our_cr - med_cr) / med_cr if med_cr > 0 else 0.0
@@ -287,6 +294,7 @@ def save_benchmark_latex(
         print("\n" + report_text)
 
 max_files=24
+valid_ds="./images/validate"
 test_ds = "./images/test"
 kodak_ds = "./images/kodak24"
 download_kodak24(kodak_ds, count=max_files)

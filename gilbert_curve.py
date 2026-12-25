@@ -9,7 +9,9 @@ def gilbert2d_coords(width, height):
 
 @lru_cache(maxsize=32)
 def _gilbert2d_coords(width: int, height: int):
-    """Generalized Hilbert curve for arbitrary rectangle (width x height)."""
+    """Generalized Hilbert curve for arbitrary rectangle (width x height).
+       return:  coords list of (y, x)
+    """
     coords = []
 
     def sgn(x):
@@ -86,112 +88,120 @@ def from_gilbert_1d(seq: np.ndarray, target_shape: tuple) -> np.ndarray:
     return out.reshape(target_shape)
 
 
+@lru_cache(maxsize=8)
+def get_8_transformed_blocks(B: int) -> np.ndarray:
+    """
+    Takes the base Level-2 curve from gilbert2d_coords(B, B) in (y, x) format
+    and generates all 8 dihedral (D4) transformations (rotations & reflections).
+    Note: All 8 are required because the path is directed (start -> end).
+    Returns an array of shape (8, B*B, 2).
+    """
+    pts = np.asarray(gilbert2d_coords(B, B), dtype=np.int32)
+    y, x = pts[:, 0], pts[:, 1]
+    M = B - 1
+
+    return np.stack([
+        np.column_stack((y, x)),           # 0: Identity
+        np.column_stack((y, M - x)),       # 1: Horizontal flip
+        np.column_stack((M - y, x)),       # 2: Vertical flip
+        np.column_stack((M - y, M - x)),   # 3: Rotate 180 deg
+        np.column_stack((x, y)),           # 4: Transpose (main diagonal flip)
+        np.column_stack((M - x, y)),       # 5: Rotate 90 deg CCW
+        np.column_stack((x, M - y)),       # 6: Rotate 90 deg CW
+        np.column_stack((M - x, M - y)),   # 7: Anti-diagonal flip
+    ], axis=0)
+
+
+def assign_block_transforms(macro_coords_yx, B: int):
+    """
+    Analyzes block adjacency along the Level-1 trajectory (macro_coords_yx)
+    and selects a seamless sequence of D4 transformations (0..7).
+    Returns:
+      - transform_ids: (N_blocks,) array of transformation indices (0..7)
+      - transforms_lut: (8, B*B, 2) array of local (dy, dx) offsets
+    """
+    transforms_lut = get_8_transformed_blocks(B)
+    macro_blocks = np.asarray(macro_coords_yx, dtype=np.int32)
+    n_blocks = len(macro_blocks)
+    M = B - 1
+
+    if n_blocks <= 1:
+        return np.zeros(n_blocks, dtype=np.int32), transforms_lut
+
+    starts = [tuple(t[0]) for t in transforms_lut]   # (sy, sx)
+    ends = [tuple(t[-1]) for t in transforms_lut]    # (ey, ex)
+
+    def is_adjacent(end_yx, start_yx, dy, dx):
+        ey, ex = end_yx
+        sy, sx = start_yx
+        if dx == 1:   return ex == M and sx == 0 and ey == sy  # Next block is right
+        if dx == -1:  return ex == 0 and sx == M and ey == sy  # Next block is left
+        if dy == 1:   return ey == M and sy == 0 and ex == sx  # Next block is down
+        if dy == -1:  return ey == 0 and sy == M and ex == sx  # Next block is up
+        return False
+
+    # 1D dynamic programming along the macro-block sequence to ensure 1-pixel steps
+    dp = np.zeros((n_blocks, 8), dtype=bool)
+    parent = np.full((n_blocks, 8), -1, dtype=np.int32)
+    dp[0, :] = True
+
+    for i in range(n_blocks - 1):
+        dy = macro_blocks[i + 1, 0] - macro_blocks[i, 0]
+        dx = macro_blocks[i + 1, 1] - macro_blocks[i, 1]
+        for t_curr in range(8):
+            if not dp[i, t_curr]:
+                continue
+            for t_next in range(8):
+                if is_adjacent(ends[t_curr], starts[t_next], dy, dx):
+                    dp[i + 1, t_next] = True
+                    parent[i + 1, t_next] = t_curr
+
+    valid_last = np.where(dp[-1])[0]
+    assert len(valid_last) > 0, "No seamless transition found between adjacent blocks!"
+
+    # Backtrack to recover the valid sequence of transformation IDs
+    transform_ids = np.zeros(n_blocks, dtype=np.int32)
+    transform_ids[-1] = valid_last[0]
+    for i in range(n_blocks - 1, 0, -1):
+        transform_ids[i - 1] = parent[i, transform_ids[i]]
+
+    return transform_ids, transforms_lut
+
+
 @lru_cache(maxsize=32)
-def gilbert_indices(width: int, height: int) -> tuple:
-    """Return index arrays (ys, xs) of length width * height in Hilbert order.
-
-    Parameters
-    ----------
-    width : int
-        Grid width in columns.
-    height : int
-        Grid height in rows.
-
-    Returns
-    -------
-    tuple[np.ndarray, np.ndarray]
-        Index arrays (ys, xs) with dtype np.int32.
+def _get_two_level_gilbert_flat_indices(h: int, w: int, block_size: int = 24) -> np.ndarray:
     """
-    coords = gilbert2d_coords(width, height)
-    expected = width * height
-    if len(coords) != expected:
-        raise ValueError(
-            f"({width}x{height}) Expected {expected} Hilbert coords, got {len(coords)}"
-        )
-
-    arr = np.asarray(coords, dtype=np.int32)
-    # gilbert2d_coords yields (y, x) pairs
-    ys = arr[:, 0]
-    xs = arr[:, 1]
-
-    bad_x = np.flatnonzero((xs < 0) | (xs >= width))
-    bad_y = np.flatnonzero((ys < 0) | (ys >= height))
-    if bad_x.size > 0 or bad_y.size > 0:
-        bad_idx = np.unique(np.concatenate([bad_x, bad_y]))[:5]
-        samples = [(int(ys[i]), int(xs[i])) for i in bad_idx]
-        raise ValueError(
-            f"({width}x{height}) Hilbert coordinates out of bounds: "
-            f"x in [{xs.min()}, {xs.max()}] (expected [0, {width - 1}]), "
-            f"y in [{ys.min()}, {ys.max()}] (expected [0, {height - 1}]), "
-            f"sample_bad_yx={samples} at indices={bad_idx.tolist()}"
-        )
-    return ys, xs
-
-
-def grid_to_hilbert_stream(grid: np.ndarray) -> np.ndarray:
-    """Map a 2D or (H, W, 1) grid into a 1D stream along the Hilbert curve.
-
-    Parameters
-    ----------
-    grid : np.ndarray
-        Input array of shape (H, W) or (H, W, 1).
-
-    Returns
-    -------
-    np.ndarray
-        1D array of length H * W ordered along the Hilbert curve.
+    Computes and caches flat 1D indices for a seamless two-level Hilbert traversal
+    (Level 1 macro-grid of blocks -> Level 2 D4-aligned intra-block curve).
     """
-    arr2d = np.asarray(grid)
-    if arr2d.ndim == 3:
-        arr2d = arr2d[..., 0]
-    h, w = arr2d.shape[:2]
-    ys, xs = gilbert_indices(w, h)
-    return arr2d[ys, xs]
+    B = int(block_size)
+    if h % B != 0 or w % B != 0:
+        raise ValueError(f"Image dimensions ({h}, {w}) must be divisible by block_size={B}")
+
+    grid_h, grid_w = h // B, w // B
+    macro_yx = gilbert2d_coords(grid_w, grid_h)
+    transform_ids, transforms_lut = assign_block_transforms(macro_yx, B)
+
+    macro_arr = np.asarray(macro_yx, dtype=np.int32)
+    coords_yx = ((macro_arr * B)[:, None, :] + transforms_lut[transform_ids]).reshape(-1, 2)
+
+    return (coords_yx[:, 0] * w + coords_yx[:, 1]).astype(np.intp)
 
 
-def hilbert_stream_to_grid(
-    stream: np.ndarray,
-    shape: tuple = None,
-    dtype: np.dtype = np.int8
-) -> np.ndarray:
-    """Map a 1D Hilbert-ordered stream back into a 2D or 3D residual grid.
+def to_two_level_gilbert_1d(arr: np.ndarray, block_size: int = 24) -> np.ndarray:
+    """Reorders leading (H, W) dimensions into a seamless 1D two-level Hilbert sequence."""
+    h, w = arr.shape[:2]
+    idx = _get_two_level_gilbert_flat_indices(h, w, block_size)
+    return arr.reshape(h * w, *arr.shape[2:])[idx]
 
-    Parameters
-    ----------
-    stream : np.ndarray
-        1D array of length height * width.
-    dtype : np.dtype, optional
-        Output array dtype (default np.int8).
-    shape : tuple[int, ...] | None, optional
-        Target shape (height, width) or (height, width, channels).
-        If None, defaults to (stream.size, 1).
 
-    Returns
-    -------
-    np.ndarray
-        Reconstructed residual array with requested dtype and shape.
-    """
-    vec = np.asarray(stream, dtype=dtype).ravel()
-
-    if shape is None:
-        return vec.reshape((vec.size, 1))
-
-    if len(shape) == 2:
-        height, width = shape
-        channels = None
-    elif len(shape) == 3:
-        height, width, channels = shape
-    else:
-        raise ValueError(f"Unsupported target shape {shape}; expected 2D or 3D")
-
-    expected = height * width
-    if vec.size != expected:
-        raise ValueError(f"Stream length {vec.size} != height*width ({expected})")
-
-    ys, xs = gilbert_indices(width, height)
-    grid_2d = np.empty((height, width), dtype=dtype)
-    grid_2d[ys, xs] = vec
-    return grid_2d.reshape(shape)
+def from_two_level_gilbert_1d(seq: np.ndarray, target_shape: tuple, block_size: int = 24) -> np.ndarray:
+    """Restores a two-level Hilbert-ordered sequence back to its original (H, W, ...) grid."""
+    h, w = target_shape[:2]
+    idx = _get_two_level_gilbert_flat_indices(h, w, block_size)
+    out = np.empty((h * w, *target_shape[2:]), dtype=seq.dtype)
+    out[idx] = seq
+    return out.reshape(target_shape)
 
 
 def unshuffle_gilbert_blocks(
@@ -223,72 +233,6 @@ def unshuffle_gilbert_blocks(
     return diff_2d, mask_2d
 
 
-def test_hilbert_transforms() -> None:
-    """Verify Hilbert curve coverage, bijection, and 2D <-> 1D roundtrip mapping."""
-    rng = np.random.default_rng(42)
-
-    for width, height in [(1, 1), (1, 7), (7, 1), (4, 4), (6, 4), (5, 9), (16, 12)]:
-        expected_len = width * height
-        ys, xs = gilbert_indices(width, height)
-
-        assert ys.shape == (expected_len,), (
-            f"({width}x{height}) ys.shape={ys.shape}, expected={(expected_len,)}"
-        )
-        assert xs.shape == (expected_len,), (
-            f"({width}x{height}) xs.shape={xs.shape}, expected={(expected_len,)}"
-        )
-
-        # Check index bounds explicitly
-        assert np.all((xs >= 0) & (xs < width)), (
-            f"({width}x{height}) xs out of [0, {width}): "
-            f"min={xs.min()}, max={xs.max()}, sample_yx={list(zip(ys[:5], xs[:5]))}"
-        )
-        assert np.all((ys >= 0) & (ys < height)), (
-            f"({width}x{height}) ys out of [0, {height}): "
-            f"min={ys.min()}, max={ys.max()}, sample_yx={list(zip(ys[:5], xs[:5]))}"
-        )
-
-        # Check uniqueness (no duplicate (y, x) pairs) and full coverage
-        pairs = np.column_stack((ys, xs))
-        unique_count = np.unique(pairs, axis=0).shape[0]
-        assert unique_count == expected_len, (
-            f"({width}x{height}) duplicate coords: unique={unique_count}, expected={expected_len}"
-        )
-
-        visited = np.zeros((height, width), dtype=bool)
-        visited[ys, xs] = True
-        missing = np.argwhere(~visited)
-        assert visited.all(), (
-            f"({width}x{height}) unvisited cells count={len(missing)}, "
-            f"first_missing={missing[:5].tolist()}"
-        )
-
-        # Verify 2D -> 1D -> 2D roundtrip for signed int8 residuals
-        grid_3d = rng.integers(-128, 128, size=(height, width, 1), dtype=np.int8)
-        stream = grid_to_hilbert_stream(grid_3d)
-        assert stream.shape == (expected_len,), (
-            f"({width}x{height}) stream.shape={stream.shape}, expected={(expected_len,)}"
-        )
-        restored_3d = hilbert_stream_to_grid(stream, (height, width, 1), dtype=np.int8)
-        assert restored_3d.shape == (height, width, 1), (
-            f"({width}x{height}) restored_3d.shape={restored_3d.shape}, "
-            f"expected={(height, width, 1)}"
-        )
-        mismatches_3d = int(np.count_nonzero(restored_3d != grid_3d))
-        assert mismatches_3d == 0, (
-            f"({width}x{height}) int8 roundtrip mismatches={mismatches_3d}/{expected_len}"
-        )
-
-        # Verify 2D -> 1D -> 2D roundtrip for 2D input and uint8 dtype
-        grid_2d = rng.integers(0, 256, size=(height, width), dtype=np.uint8)
-        stream_u8 = grid_to_hilbert_stream(grid_2d)
-        restored_u8 = hilbert_stream_to_grid(stream_u8, (height, width), dtype=np.uint8)
-        mismatches_u8 = int(np.count_nonzero(restored_u8 != grid_2d))
-        assert mismatches_u8 == 0, (
-            f"({width}x{height}) uint8 roundtrip mismatches={mismatches_u8}/{expected_len}"
-        )
-
-
 def test_gilbert_curve():
     rng = np.random.default_rng(42)
 
@@ -310,9 +254,14 @@ def test_gilbert_curve():
         restored = from_gilbert_1d(seq, shape)
         assert np.array_equal(data, restored), f"Round-trip mismatch for {shape}"
 
+        # 4. Verify lossless round-trip block-based reorder
+    for shape in [(72, 72, 72), (360, 624, 1), (24, 24)]:
+        data = rng.integers(-128, 127, size=shape, dtype=np.int8)
+        seq = to_two_level_gilbert_1d(data)
+        restored = from_two_level_gilbert_1d(seq, shape)
+        assert np.array_equal(data, restored), f"Two-level Round-trip mismatch for {shape}"
 
 if __name__ == "__main__":
 
     test_gilbert_curve()
-    test_hilbert_transforms()
     print("All Gilbert curve tests passed (coverage, 1-step continuity, round-trip).")
